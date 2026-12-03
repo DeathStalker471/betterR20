@@ -298,3 +298,138 @@ describe('Charactermancer background equipment - no empty "choose one, nothing t
 		expect(items).not.toContain('Common clothes');
 	});
 });
+
+// Regression guard for the live "massive spell list" bug: the Spells-step preview for a Ranger
+// (Free Basic Rules, no Classes filter) fires a plain name-lookup GraphQL query (confirmed live,
+// identical shape to the already-working Items name-lookup: filters:[{conjuction:"or",
+// criteria:[{field:"name",v:"X"}]}]) for a single known spell like "Hunter's Mark". The isSpells
+// branch used to call inject(await getSpells(), spellEntry) unconditionally, so a query with no
+// Classes filter fell through to "the standalone unfiltered browser" and dumped every spell in
+// the game. This gives window.fetch its own stubbed native response and a fake multi-spell
+// DataLoader result so the full real fetch-patch runs end-to-end, not just a builder function.
+describe('Charactermancer fetch patch: Spells category name-lookup (not class-filtered)', () => {
+	const GRAPHQL_URL = 'https://compendium.production.roll20preflight.net/graphql';
+
+	function fakeSpell (name, source) {
+		return {
+			name, source, level: 1, school: 'D',
+			classes: { fromClassList: [] },
+			components: {}, duration: [{ type: 'instant' }],
+			time: [{ number: 1, unit: 'action' }],
+			range: { type: 'point', distance: { type: 'feet', amount: 30 } },
+			entries: [],
+		};
+	}
+
+	function spellsQueryBody (...names) {
+		const criteria = names.map(n => `{field:"name",v:"${n}"}`).join(',');
+		const query = `{
+                ruleSystem(shortName: "dnd5e" ) {
+                    category(name: "Spells") {
+	filterAndSortPages(filters: [{conjuction:"or",criteria:[${criteria}]}], resultsPerPage: 1000, pageNumber: 0) {
+		id
+name
+properties
+children {id
+name
+properties
+book {name
+itemId
+systemVersion
+isOwned}}
+publisher {name
+logoUrl}
+book {name
+itemId
+systemVersion
+isOwned}
+	}
+}
+                }
+            }`;
+		return JSON.stringify({ query });
+	}
+
+	// Shaped like the real "cache warm-up" request confirmed live: fires once right after a
+	// spellcasting class is added, carries no name filter and no Classes filter at all.
+	function bulkSpellsQueryBody () {
+		const query = `{
+                ruleSystem(shortName: "dnd5e" ) {
+                    category(name: "Spells") {
+	filterAndSortPages(resultsPerPage: 1000, pageNumber: 0) {
+		id
+name
+properties
+children {id
+name
+properties
+book {name
+itemId
+systemVersion
+isOwned}}
+publisher {name
+logoUrl}
+book {name
+itemId
+systemVersion
+isOwned}
+	}
+}
+                }
+            }`;
+		return JSON.stringify({ query });
+	}
+
+	async function runFetch (body) {
+		const env = createRoll20Env();
+		// The real fetch patch builds its injected response with `new Response(...)` - a browser
+		// global Node doesn't provide, so give the VM a minimal stand-in.
+		env.Response = class Response {
+			constructor (responseBody) { this._body = responseBody; }
+			async json () { return JSON.parse(this._body); }
+		};
+		// Native server has no third-party content for this query - matches every real example
+		// seen live (native always came back empty/near-empty for 5etools-only spells).
+		env.window.fetch = async () => ({
+			json: async () => ({ data: { ruleSystem: { category: { filterAndSortPages: [] } } }, extensions: {} }),
+		});
+		env.DataLoader = {
+			pCacheAndGetAllSite: async (prop) => (prop === 'spell' ? [
+				fakeSpell('Hunter\'s Mark', 'XPHB'),
+				fakeSpell('Fireball', 'XPHB'),
+				fakeSpell('Magic Missile', 'XPHB'),
+				fakeSpell('Cure Wounds', 'XPHB'),
+				fakeSpell('Eldritch Blast', 'XPHB'),
+			] : []),
+		};
+		const context = vm.createContext(env);
+		load2024FromDist(context);
+		loadCharactermancerFromDist(context);
+		const response = await context.window.fetch(GRAPHQL_URL, { method: 'POST', body });
+		return response.json();
+	}
+
+	test('a single-name lookup (e.g. "Hunter\'s Mark") returns only that spell, not every spell in the game', async () => {
+		const data = await runFetch(spellsQueryBody("Hunter's Mark"));
+		const pages = data.data.ruleSystem.category.filterAndSortPages;
+		expect(pages.map(p => p.name)).toEqual(["Hunter's Mark"]);
+	});
+
+	test('a multi-name lookup returns exactly those spells, in any order, with no extras', async () => {
+		const data = await runFetch(spellsQueryBody('Fireball', 'Cure Wounds'));
+		const pages = data.data.ruleSystem.category.filterAndSortPages;
+		expect(new Set(pages.map(p => p.name))).toEqual(new Set(['Fireball', 'Cure Wounds']));
+		expect(pages.length).toBe(2);
+	});
+
+	// Regression guard for the "entire spell list loads when Ranger is added" bug: a request with
+	// NEITHER a name filter NOR a Classes filter (confirmed live to be Roll20's own cache warm-up,
+	// firing immediately on class add, long before the Spells step or any feat is reached - not a
+	// player-facing "browse everything" action) must not get our whole spell catalog injected into
+	// it. The native "from server" response (possibly empty) is left alone instead.
+	test('a request with no name filter and no Classes filter (the cache warm-up fired on class add) injects nothing', async () => {
+		const data = await runFetch(bulkSpellsQueryBody());
+		const pages = data.data.ruleSystem.category.filterAndSortPages;
+		expect(pages).toEqual([]);
+	});
+});

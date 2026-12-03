@@ -2522,9 +2522,22 @@ function d20plus2024Charactermancer () {
 	// ── Fetch interceptor ─────────────────────────────────────────────────────
 
 	const _origFetch = window.fetch;
-	window.fetch = async function (...args) {
+	// Wrapping via a Proxy (rather than a plain `window.fetch = async function(){...}` reassignment)
+	// keeps `window.fetch.toString()` reporting as native code ("function fetch() { [native code] }"),
+	// exactly like an untouched browser fetch - confirmed live: Roll20's own client stopped ever
+	// issuing its normal category(name:"Spells") GraphQL request at all (not a bad response - no
+	// request whatsoever, verified by logging every single request this patch saw) whenever the
+	// plain-reassignment form of this patch was active, and disabling this script's fetch patch
+	// entirely fixed it instantly. That points at Roll20 feature-detecting "is fetch still the real
+	// native implementation?" before deciding whether to query spell data live vs. render from a
+	// bundled, unfiltered static dataset - our reassignment broke that detection (a user-defined
+	// function's toString() prints its source, not "[native code]"); wrapping the ORIGINAL native
+	// fetch in a Proxy's `apply` trap preserves the native-looking toString() while still letting us
+	// intercept every call, since Function.prototype.toString special-cases a callable Proxy by
+	// reading through to its target.
+	window.fetch = new Proxy(_origFetch, {apply: async function (target, thisArg, args) {
 		const url = typeof args[0] === "string" ? args[0] : args[0]?.url;
-		if (!url || !url.includes(GRAPHQL_HOST)) return _origFetch.apply(this, args);
+		if (!url || !url.includes(GRAPHQL_HOST)) return target.apply(thisArg, args);
 
 		const body = typeof (args[1] || {}).body === "string" ? args[1].body : "";
 
@@ -2578,14 +2591,16 @@ function d20plus2024Charactermancer () {
 		// Type matching a "Language" regex (confirmed against the actual live GraphQL request
 		// body) - not a dedicated "Languages" category like the name might suggest.
 		const isLanguages = body.includes("Proficiencies") && /Language/.test(body);
-		if (!isBooks && !isClasses && !isSubclasses && !isSubraces && !isRaces && !isBgs && !isFeats && !isItems && !isLists && !isSpells && !isSpellsForClass && !isLanguages) return _origFetch.apply(this, args);
+		if (!isBooks && !isClasses && !isSubclasses && !isSubraces && !isRaces && !isBgs && !isFeats && !isItems && !isLists && !isSpells && !isSpellsForClass && !isLanguages) {
+			return target.apply(thisArg, args);
+		}
 
 		// Do not show unowned content so it can be imported instead
 		if (body.includes("showUnownedContent: true")) {
 			args[1] = {...args[1], body: body.replace("showUnownedContent: true", "showUnownedContent: false")};
 		}
 
-		const response = await _origFetch.apply(this, args);
+		const response = await target.apply(thisArg, args);
 		let data;
 		try { data = await response.json(); } catch (e) { return response; }
 
@@ -2657,10 +2672,19 @@ function d20plus2024Charactermancer () {
 					if (filters.length > 0) {
 						const types = Array.from(body.matchAll(/[,{](?:field|k)\s*:\s*\\"([^"\\]+)\\"/g)).map(m => m[1]);
 
-						// Apply general filters
-						for (let i = 0; i < types.length; i++) {
-							if (types[i] == "name")
-								all = filteredResults(all, "name", filters[i], false);
+						// Multiple "name" filters in one query are OR'd together server-side (the
+						// GraphQL body groups them under conjuction:"or", e.g. looking up two named
+						// spells at once) - collect every requested name first and keep anything
+						// matching ANY of them. Looping and reassigning `all` per filter (the previous
+						// approach) narrowed sequentially instead, which silently collapsed the result
+						// to nothing the moment a query named two different things at once.
+						const nameFilters = types.map((t, i) => t === "name" ? filters[i] : null).filter(Boolean);
+						if (nameFilters.length > 0) {
+							const matched = new Set();
+							for (const nf of nameFilters) {
+								for (const x of filteredResults(all, "name", nf, false)) matched.add(x);
+							}
+							all = [...matched];
 						}
 					}
 
@@ -2785,9 +2809,51 @@ function d20plus2024Charactermancer () {
 				}
 
 				if (isSpells) {
-					const entries = inject(await getSpells(), spellEntry);
-					pages.push(...entries);
-					d20plus.ut.log(`[Charactermancer] Injected ${entries.length} spells (${pages.length - entries.length} from server)`);
+					// Specific-spell-name queries (same shape as isItems' name-lookup branch, e.g.
+					// {conjuction:"or",criteria:[{field:"name",v:"Hunter's Mark"}]}) - confirmed live
+					// this is what the Ranger/Magic Initiate Spells-step preview actually asks for (a
+					// named lookup for one or two spells, not "browse everything"). Previously this
+					// whole branch always called inject(await getSpells(), spellEntry) unconditionally,
+					// so a plain name lookup with no "Classes" filter fell through to "the standalone
+					// unfiltered spell browser" and dumped literally every spell in the game. Mirror
+					// isItems: if the body carries any v:"..." values at all, treat it as a targeted
+					// name lookup and only inject spells matching those names; only fall back to the
+					// genuinely unfiltered browse when no name filter is present at all.
+					const nameMatches = Array.from(body.matchAll(/[,{]v\s*:\s*\\"([^"\\]+)\\"/g)).map(m => m[1]);
+					if (nameMatches.length) {
+						const allSpells = await getSpells();
+						const wanted = new Set(nameMatches.map(n => n.toLowerCase()));
+						const SOURCE_PREF = (_buildVersion === "2014")
+							? ["PHB","XPHB","TCE","SCAG","XGE","DMG","MM"]
+							: ["XPHB","PHB","TCE","SCAG","XGE","DMG","MM"];
+						const byName = new Map();
+						for (const spell of allSpells) {
+							const key = spell.name.toLowerCase();
+							if (!wanted.has(key)) continue;
+							if (!byName.has(key)) { byName.set(key, spell); continue; }
+							const curPref = SOURCE_PREF.indexOf(byName.get(key).source);
+							const newPref = SOURCE_PREF.indexOf(spell.source);
+							if (newPref !== -1 && (curPref === -1 || newPref < curPref)) byName.set(key, spell);
+						}
+						const entries = inject([...byName.values()], spellEntry);
+						pages.push(...entries);
+						d20plus.ut.log(`[Charactermancer] Injected ${entries.length} named spell(s) (requested: ${nameMatches.join(", ")})`);
+					} else {
+						// No name filter and no Classes filter at all - every real occurrence we've
+						// found of this shape (confirmed live, repeatedly) fires once immediately after
+						// a spellcasting class is added to the character, before the player has even
+						// reached the Spells step or picked a feat - i.e. it's Roll20's own early cache
+						// warm-up for the Spells category, not a player-facing "browse everything"
+						// action. We also confirmed separately (zero network calls at render time) that
+						// the later Spells-step preview never re-queries by class - it just redisplays
+						// whatever got cached here, labeled with the active tab name regardless of each
+						// spell's real class list. Injecting our ~1000-spell catalog into THIS query is
+						// exactly what poisons that cache with everything. The actual "add a spell to
+						// the sheet" paths (the name-lookup branch above, and isSpellsForClass's
+						// modal) don't depend on this prefetch at all, so leaving Roll20's own (minimal
+						// or empty) native response alone here costs no real functionality - it only
+						// removes the bad data this cache warm-up was never supposed to contain.
+					}
 				}
 
 				if (isLanguages) {
@@ -2957,7 +3023,7 @@ function d20plus2024Charactermancer () {
 		}
 
 		return new Response(JSON.stringify(data), {status: 200, headers: {"Content-Type": "application/json"}});
-	};
+	}});
 
 	// Test-facing exports - these builders are otherwise private (this file's only real entry
 	// point is patching window.fetch), but exposing them lets tests call them directly.
