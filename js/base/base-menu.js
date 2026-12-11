@@ -275,8 +275,13 @@ function baseMenu () {
 				// Menu just opened — rebuild buttons with fresh state
 				_contextMenuVisible = true;
 
+				// Roll20's icon markup changed from an inline-SVG <use> element (whose textContent
+				// used to literally read e.g. "characterSheet") to an empty DIV identified only by
+				// a "r20-icon-<kebab-name>" class (e.g. "r20-icon-character-sheet") - textContent is
+				// always empty now, so the old check never matched and this branch silently stopped
+				// firing for tokens. Match on the class instead.
 				const hasTokenOptions = Array.from(menu.querySelectorAll('.grimoire__roll20-icon')).some(
-					icon => icon.textContent === 'characterSheet' || icon.textContent === 'turnOrderAdd'
+					icon => icon.classList.contains('r20-icon-character-sheet') || icon.classList.contains('r20-icon-turn-order-add')
 				);
 
 				if (hasTokenOptions) {
